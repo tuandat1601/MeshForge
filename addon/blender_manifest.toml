@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "meshforge"
+version = "0.1.5"
+name = "MeshForge"
+tagline = "Code-driven Low-Poly 3D Modeling DSL for Blender 5.0+"
+maintainer = "MeshForge"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = [
+  "SPDX:MIT",
+]
