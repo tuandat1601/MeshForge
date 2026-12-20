@@ -67,3 +67,4 @@ class CharacterSpec:
     sculpt_anatomy: bool = False
     anatomy_strength: float = 1.0
     sculpt_gender: str = "male"
+    auto_uv: bool = False

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import bpy
+import numpy as np
 from mathutils import Vector
 
 from .mesh_adapter import COLLECTION_NAME
@@ -55,18 +56,19 @@ def _point_camera_at(cam_obj: bpy.types.Object, eye: Vector, target: Vector) -> 
 
 
 def _stitch_2x2(tile_paths: List[Path], out_path: Path, tile_size: int) -> None:
-    """Stitch 4 square PNGs [top_left, top_right, bottom_left, bottom_right] via bpy.data.images."""
+    """Stitch 4 square PNGs [top_left, top_right, bottom_left, bottom_right] via NumPy + bpy.data.images."""
     full_w = tile_size * 2
     full_h = tile_size * 2
     out_img = bpy.data.images.new(name="MF_Preview_Grid", width=full_w, height=full_h, alpha=True)
 
-    # RGBA flat buffer (Blender image origin is bottom-left!)
+    # RGBA buffer (Blender image origin is bottom-left!)
     # Layout:
     #   Top-Left  (row >= tile_size, col < tile_size)  = tile_paths[0] (Front)
     #   Top-Right (row >= tile_size, col >= tile_size) = tile_paths[1] (Side)
     #   Bot-Left  (row < tile_size,  col < tile_size)  = tile_paths[2] (Back)
     #   Bot-Right (row < tile_size,  col >= tile_size) = tile_paths[3] (3/4 Iso)
-    grid = [0.12, 0.12, 0.14, 1.0] * (full_w * full_h)
+    grid = np.empty((full_h, full_w, 4), dtype=np.float32)
+    grid[:] = (0.12, 0.12, 0.14, 1.0)
     offsets = [
         (0, tile_size),          # Top-Left
         (tile_size, tile_size),  # Top-Right
@@ -77,18 +79,18 @@ def _stitch_2x2(tile_paths: List[Path], out_path: Path, tile_size: int) -> None:
     for idx, tile_path in enumerate(tile_paths):
         img = bpy.data.images.load(str(tile_path), check_existing=False)
         try:
-            pixels = list(img.pixels)
             tw, th = img.size[0], img.size[1]
+            buf = np.empty(tw * th * 4, dtype=np.float32)
+            img.pixels.foreach_get(buf)
+            tile = buf.reshape((th, tw, 4))
             ox, oy = offsets[idx]
-            row_floats = tw * 4
-            for y in range(min(th, tile_size)):
-                src_start = y * row_floats
-                dst_start = ((oy + y) * full_w + ox) * 4
-                grid[dst_start : dst_start + row_floats] = pixels[src_start : src_start + row_floats]
+            h_copy = min(th, tile_size)
+            w_copy = min(tw, tile_size)
+            grid[oy : oy + h_copy, ox : ox + w_copy, :] = tile[:h_copy, :w_copy, :]
         finally:
             bpy.data.images.remove(img)
 
-    out_img.pixels.foreach_set(grid)
+    out_img.pixels.foreach_set(grid.ravel())
     out_img.filepath_raw = str(out_path)
     out_img.file_format = "PNG"
     out_img.save()
@@ -125,6 +127,17 @@ def render_4view_preview(
     cam_obj = bpy.data.objects.new(name="MF_Preview_Cam", object_data=cam_data)
     scene.collection.objects.link(cam_obj)
 
+    # Isolate MeshForge_Build objects during preview so references/other scene objects don't obscure it
+    build_col = bpy.data.collections.get(COLLECTION_NAME)
+    build_objs = set(build_col.objects) if build_col is not None else set()
+    prev_hide_render: Dict[bpy.types.Object, bool] = {}
+    if build_objs:
+        for obj in scene.objects:
+            if obj is cam_obj:
+                continue
+            prev_hide_render[obj] = obj.hide_render
+            obj.hide_render = obj not in build_objs
+
     tile_paths: List[Path] = []
     final_path = out_dir / filename
 
@@ -140,16 +153,22 @@ def render_4view_preview(
         scene.display.shading.color_type = "MATERIAL"
         scene.display.shading.show_cavity = True
 
-        # Distance based on 50mm lens FOV so full model fits comfortably with margin
+        # True Orthographic views for Front/Side/Back + 50mm Perspective for 3/4 Iso
         dist = radius * 3.2
+        ortho_scale = radius * 2.35
         views = [
-            ("front", Vector((0.0, -1.0, 0.08))),
-            ("side", Vector((1.0, 0.0, 0.08))),
-            ("back", Vector((0.0, 1.0, 0.08))),
-            ("iso", Vector((0.72, -0.78, 0.42))),
+            ("front", Vector((0.0, -1.0, 0.0)), "ORTHO"),
+            ("side", Vector((1.0, 0.0, 0.0)), "ORTHO"),
+            ("back", Vector((0.0, 1.0, 0.0)), "ORTHO"),
+            ("iso", Vector((0.72, -0.78, 0.42)), "PERSP"),
         ]
 
-        for label, dir_vec in views:
+        for label, dir_vec, cam_type in views:
+            cam_data.type = cam_type
+            if cam_type == "ORTHO":
+                cam_data.ortho_scale = ortho_scale
+            else:
+                cam_data.lens = 50.0
             eye = center + dir_vec.normalized() * dist
             _point_camera_at(cam_obj, eye, center)
             tile_path = out_dir / f"_tile_{label}.png"
@@ -159,6 +178,13 @@ def render_4view_preview(
 
         _stitch_2x2(tile_paths, final_path, tile_size)
     finally:
+        # Restore object visibility
+        for obj, was_hidden in prev_hide_render.items():
+            try:
+                obj.hide_render = was_hidden
+            except ReferenceError:
+                pass
+
         # Restore all user scene settings
         scene.render.engine = prev_engine
         scene.camera = prev_camera

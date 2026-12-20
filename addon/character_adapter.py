@@ -493,13 +493,26 @@ def build_character_in_scene(
                 continue
             bm.faces.new((v00, v01, v11, v10))
 
-    # 2. Cap crown of head cleanly (watertight pole at Z = spec.height)
+    # 2. Cap crown of head cleanly with 100% all-quad 2x4 symmetric grid (no 12-pole fan!)
+    # Maps the 12-vert top_ring onto the boundary of a 3x5 vertex grid with 3 center verts along X=0.
     top_ring = torso_rings[-1]
-    crown_v = bm.verts.new((0.0, spec.torso_slices[-1].cy, spec.height))
-    vg_map[id(crown_v)] = "Head"
-    for c_i in range(12):
-        cn = (c_i + 1) % 12
-        bm.faces.new((top_ring[c_i], top_ring[cn], crown_v))
+    top_sl = spec.torso_slices[-1]
+    dome_z_mid = top_sl.z + (spec.height - top_sl.z) * 0.72
+    i_f = bm.verts.new((0.0, top_sl.cy - top_sl.ry_front * 0.52, dome_z_mid))
+    i_m = bm.verts.new((0.0, top_sl.cy, spec.height))
+    i_b = bm.verts.new((0.0, top_sl.cy + top_sl.ry_back * 0.52, dome_z_mid))
+    for cv in (i_f, i_m, i_b):
+        vg_map[id(cv)] = "Head"
+    # Left half (+X) 4 quads
+    bm.faces.new((top_ring[0], top_ring[1], top_ring[2], i_f))
+    bm.faces.new((i_f, top_ring[2], top_ring[3], i_m))
+    bm.faces.new((i_m, top_ring[3], top_ring[4], i_b))
+    bm.faces.new((i_b, top_ring[4], top_ring[5], top_ring[6]))
+    # Right half (-X) 4 quads
+    bm.faces.new((top_ring[11], top_ring[0], i_f, top_ring[10]))
+    bm.faces.new((top_ring[10], i_f, i_m, top_ring[9]))
+    bm.faces.new((top_ring[9], i_m, i_b, top_ring[8]))
+    bm.faces.new((top_ring[8], i_b, top_ring[6], top_ring[7]))
 
     # 3. Split pelvis bottom (ring 0) cleanly into Left (+X) & Right (-X) 8-vert hip sockets
     pelvis = torso_rings[0]
@@ -576,14 +589,29 @@ def build_character_in_scene(
         vg.add(indices, 1.0, "REPLACE")
 
     # Stage 2: Optional Catmull-Clark Subdivision + Procedural Anatomical Sculpting
+    joints_out: Dict[str, List[float]] = {k: [round(v[0], 5), round(v[1], 5), round(v[2], 5)] for k, v in spec.joints.items()}
     if spec.subdiv_levels > 0 or spec.sculpt_anatomy:
         from . import sculpt_adapter
 
-        verts_count, faces_count, quads_count, tris_count = sculpt_adapter.apply_sculpt_refinement(
+        verts_count, faces_count, quads_count, tris_count, non_manifold, shift_z = sculpt_adapter.apply_sculpt_refinement(
             context,
             obj,
             spec,
         )
+        if abs(shift_z) > 1e-6:
+            for k, coord in joints_out.items():
+                coord[2] = round(coord[2] + shift_z, 5)
+
+    # Persist joint landmarks directly on the Blender object so Fit Rigify works anytime!
+    obj["meshforge_joints"] = json.dumps(joints_out)
+    obj["meshforge_height"] = float(spec.height)
+
+    # Optional Auto-UV pass (Smart UV Project for TexForge / texture projection)
+    uv_generated = False
+    if spec.auto_uv:
+        from .mesh_adapter import apply_auto_uv
+
+        uv_generated = apply_auto_uv(context, obj)
 
     # Place optional Front/Side/Back reference images in MeshForge_References
     refs_placed = _place_reference_planes(context, spec)
@@ -603,6 +631,7 @@ def build_character_in_scene(
         "quad_faces": quads_count,
         "total_tris": tris_count,
         "non_manifold_edges": non_manifold,
+        "auto_uv": uv_generated,
         "vertex_groups": sorted(vg_by_idx.keys()),
         "references_placed": refs_placed,
         "bounds_min": bmin,
@@ -612,7 +641,7 @@ def build_character_in_scene(
             "depth_y": round(bmax[1] - bmin[1], 4),
             "height_z": round(bmax[2] - bmin[2], 4),
         },
-        "joints": spec.joints,
+        "joints": joints_out,
     }
 
     if report_path is not None:

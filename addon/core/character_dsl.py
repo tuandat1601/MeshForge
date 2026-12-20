@@ -24,11 +24,13 @@ class CharacterBuilder:
         height: float = 1.60,
         shade_smooth: bool = True,
         clay_color: Tuple[float, float, float] = (0.82, 0.78, 0.75),
+        auto_uv: bool = False,
     ) -> "CharacterBuilder":
         self._spec.name = str(name)
         self._spec.height = float(height)
         self._spec.shade_smooth = bool(shade_smooth)
         self._spec.clay_color = (float(clay_color[0]), float(clay_color[1]), float(clay_color[2]))
+        self._spec.auto_uv = bool(auto_uv)
         return self
 
     def references(

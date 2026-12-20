@@ -6,11 +6,13 @@ from pathlib import Path
 from typing import Optional
 
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 
 from . import mesh_adapter
 from . import preview_adapter
+from . import rigify_adapter
 
 _watch_state = {
     "last_mtime": 0.0,
@@ -120,6 +122,14 @@ def _on_auto_reload_toggle(self, context) -> None:
             bpy.app.timers.unregister(_hot_reload_timer)
 
 
+@persistent
+def _on_file_load_post(_dummy) -> None:
+    """Resume Auto-Reload watcher automatically when reopening a .blend file."""
+    scene = getattr(bpy.context, "scene", None)
+    if scene is not None and hasattr(scene, "meshforge") and scene.meshforge.auto_reload:
+        _on_auto_reload_toggle(scene.meshforge, bpy.context)
+
+
 class MeshForgeSettings(PropertyGroup):
     workspace_dir: StringProperty(
         name="Workspace",
@@ -129,7 +139,7 @@ class MeshForgeSettings(PropertyGroup):
     )
     model_file: StringProperty(
         name="Model Script",
-        description="Python model script defining `def build_model(m):`",
+        description="Python model script defining `def build_model(m):` or `def build_character(c):`",
         subtype="FILE_PATH",
         default=_default_model_file(),
     )
@@ -142,6 +152,11 @@ class MeshForgeSettings(PropertyGroup):
     auto_preview_on_reload: BoolProperty(
         name="Auto 4-View Preview",
         description="Also re-render 4-view preview.png on auto-reload",
+        default=False,
+    )
+    apply_auto_weights: BoolProperty(
+        name="Draft Auto Weights",
+        description="Parent character mesh to fitted Rigify Metarig with Automatic Weights",
         default=False,
     )
 
@@ -228,8 +243,53 @@ class MESHFORGE_OT_finalize_model(Operator):
             return {"CANCELLED"}
 
 
+class MESHFORGE_OT_fit_rigify(Operator):
+    bl_idname = "meshforge.fit_rigify"
+    bl_label = "Fit Rigify Metarig"
+    bl_description = "Spawn and snap a Rigify Metarig to the character's blueprint joint coordinates"
+
+    def execute(self, context):
+        settings = context.scene.meshforge
+        try:
+            res = rigify_adapter.fit_rigify_metarig(
+                context,
+                apply_auto_weights=settings.apply_auto_weights,
+            )
+            mode_str = "Rigify Metarig" if res["used_rigify"] else "Compatible Armature"
+            w_str = " + Auto Weights" if res["weights_applied"] else ""
+            self.report(
+                {"INFO"},
+                f"Fitted {mode_str} '{res['rig_name']}' ({res['bones_snapped']} bones{w_str})",
+            )
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Fit Rigify failed: {exc}")
+            return {"CANCELLED"}
+
+
+class MESHFORGE_OT_auto_uv(Operator):
+    bl_idname = "meshforge.auto_uv"
+    bl_label = "Auto-UV (Smart Project)"
+    bl_description = "Generate clean non-overlapping UVs on MeshForge_Build meshes (or active mesh)"
+
+    def execute(self, context):
+        try:
+            col = bpy.data.collections.get(mesh_adapter.COLLECTION_NAME)
+            targets = [o for o in col.objects if o.type == "MESH"] if col is not None else []
+            if not targets and context.active_object and context.active_object.type == "MESH":
+                targets = [context.active_object]
+            if not targets:
+                raise RuntimeError("No mesh found in MeshForge_Build or active selection.")
+            done = sum(1 for o in targets if mesh_adapter.apply_auto_uv(context, o))
+            self.report({"INFO"}, f"Auto-UV generated on {done} mesh(es).")
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Auto-UV failed: {exc}")
+            return {"CANCELLED"}
+
+
 class MESHFORGE_PT_main_panel(Panel):
-    bl_label = "MeshForge v0.1.5"
+    bl_label = "MeshForge v0.2.0"
     bl_idname = "MESHFORGE_PT_main_panel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -267,6 +327,12 @@ class MESHFORGE_PT_main_panel(Panel):
         op_join = row3.operator("meshforge.finalize_model", text="Finalize (1 Mesh)", icon="AUTOMERGE_ON")
         op_join.join_mesh = True
 
+        rig_box = layout.box()
+        rig_box.label(text="Rigify & UV Pipeline", icon="ARMATURE_DATA")
+        rig_box.prop(settings, "apply_auto_weights")
+        rig_box.operator("meshforge.fit_rigify", icon="OUTLINER_OB_ARMATURE")
+        rig_box.operator("meshforge.auto_uv", icon="UV")
+
         if _watch_state["last_summary"]:
             info = layout.box()
             info.label(text="Last Build:", icon="INFO")
@@ -280,6 +346,8 @@ _CLASSES = (
     MESHFORGE_OT_render_preview,
     MESHFORGE_OT_clear_model,
     MESHFORGE_OT_finalize_model,
+    MESHFORGE_OT_fit_rigify,
+    MESHFORGE_OT_auto_uv,
     MESHFORGE_PT_main_panel,
 )
 
@@ -288,12 +356,19 @@ def register() -> None:
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.meshforge = PointerProperty(type=MeshForgeSettings)
+    if _on_file_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_file_load_post)
 
 
 def unregister() -> None:
+    if _on_file_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_file_load_post)
     if bpy.app.timers.is_registered(_hot_reload_timer):
         bpy.app.timers.unregister(_hot_reload_timer)
     if hasattr(bpy.types.Scene, "meshforge"):
         del bpy.types.Scene.meshforge
     for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

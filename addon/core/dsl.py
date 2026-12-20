@@ -97,6 +97,45 @@ def _part_local_half_extents(part: PartSpec) -> Vec3:
     return (hx * max_sx, hy * max_sy, hz)
 
 
+def _part_local_center_offset(part: PartSpec) -> Vec3:
+    """Compute local-space center offset of a part's geometry relative to its origin."""
+    if part.kind == "tube" and part.points:
+        xs = [p[0] for p in part.points]
+        ys = [p[1] for p in part.points]
+        zs = [p[2] for p in part.points]
+        return (
+            (min(xs) + max(xs)) * 0.5,
+            (min(ys) + max(ys)) * 0.5,
+            (min(zs) + max(zs)) * 0.5,
+        )
+    return (0.0, 0.0, 0.0)
+
+
+def _rotate_vec(vec: Vec3, rot_deg: Vec3) -> Vec3:
+    """Rotate a 3D vector by XYZ Euler angles in degrees (Rz * Ry * Rx)."""
+    if vec == (0.0, 0.0, 0.0) or rot_deg == (0.0, 0.0, 0.0):
+        return vec
+    rx, ry, rz = (math.radians(a) for a in rot_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    vx, vy, vz = vec
+    r00 = cy * cz
+    r01 = cz * sx * sy - cx * sz
+    r02 = cx * cz * sy + sx * sz
+    r10 = cy * sz
+    r11 = cx * cz + sx * sy * sz
+    r12 = cx * sy * sz - cz * sx
+    r20 = -sy
+    r21 = cy * sx
+    r22 = cx * cy
+    return (
+        r00 * vx + r01 * vy + r02 * vz,
+        r10 * vx + r11 * vy + r12 * vz,
+        r20 * vx + r21 * vy + r22 * vz,
+    )
+
+
 def _rotated_half_extents(half: Vec3, rot_deg: Vec3) -> Vec3:
     """Approximate world-space AABB half-extents after XYZ Euler rotation."""
     rx, ry, rz = (math.radians(a) for a in rot_deg)
@@ -268,6 +307,7 @@ class Model:
         self._origin_ground = True
         self._join_mesh = False
         self._weighted_normals = True
+        self._auto_uv = False
         self._parts: List[PartSpec] = []
         self._part_map: Dict[str, PartBuilder] = {}
         self._materials: Dict[str, MaterialSpec] = dict(BUILTIN_MATERIALS)
@@ -278,11 +318,13 @@ class Model:
         ground: bool = True,
         join_mesh: bool = False,
         weighted_normals: bool = True,
+        auto_uv: bool = False,
     ) -> "Model":
         self._name = str(name)
         self._origin_ground = bool(ground)
         self._join_mesh = bool(join_mesh)
         self._weighted_normals = bool(weighted_normals)
+        self._auto_uv = bool(auto_uv)
         return self
 
     def material(
@@ -515,15 +557,18 @@ class Model:
         """Resolve all relative anchors into world centers and ground to Z = 0."""
         resolved_loc: Dict[str, Vec3] = {}
         resolved_half: Dict[str, Vec3] = {}
+        resolved_off: Dict[str, Vec3] = {}
 
-        # Precompute world-space half extents for each part
+        # Precompute world-space half extents and local center offsets for each part
         for p in self._parts:
             resolved_half[p.name] = _rotated_half_extents(_part_local_half_extents(p), p.rot)
+            resolved_off[p.name] = _rotate_vec(_part_local_center_offset(p), p.rot)
 
         # Resolve anchors in declaration order (supports chained anchors)
         for p in self._parts:
+            off_x, off_y, off_z = resolved_off[p.name]
             if p.anchor is None:
-                resolved_loc[p.name] = p.loc
+                resolved_loc[p.name] = (p.loc[0] + off_x, p.loc[1] + off_y, p.loc[2] + off_z)
                 continue
 
             anc = p.anchor
@@ -574,7 +619,7 @@ class Model:
                 raise ValueError(f"Unknown anchor relation '{anc.relation}'.")
 
             resolved_loc[p.name] = (nx, ny, nz)
-            p.loc = (nx, ny, nz)
+            p.loc = (nx - off_x, ny - off_y, nz - off_z)
 
         # Compute overall bounding box (including mirrored X copies)
         if not self._parts:
@@ -585,12 +630,13 @@ class Model:
                 origin_ground=self._origin_ground,
                 join_mesh=self._join_mesh,
                 weighted_normals=self._weighted_normals,
+                auto_uv=self._auto_uv,
             )
 
         min_x = min_y = min_z = float("inf")
         max_x = max_y = max_z = float("-inf")
         for p in self._parts:
-            cx, cy, cz = p.loc
+            cx, cy, cz = resolved_loc[p.name]
             hx, hy, hz = resolved_half[p.name]
             xs = [cx, -cx] if p.mirror_x else [cx]
             for x in xs:
@@ -616,6 +662,7 @@ class Model:
             origin_ground=self._origin_ground,
             join_mesh=self._join_mesh,
             weighted_normals=self._weighted_normals,
+            auto_uv=self._auto_uv,
             bounds_min=(round(min_x, 4), round(min_y, 4), round(min_z, 4)),
             bounds_max=(round(max_x, 4), round(max_y, 4), round(max_z, 4)),
         )

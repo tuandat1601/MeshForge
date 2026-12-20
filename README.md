@@ -6,7 +6,7 @@
 
 [![Blender](https://img.shields.io/badge/Blender-5.0%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/)
 [![Python](https://img.shields.io/badge/Python-Zero--bpy%20Core-3776AB?logo=python&logoColor=white)](#architecture)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#roadmap)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue)](#roadmap)
 [![License](https://img.shields.io/badge/license-MIT-green)](#license)
 
 *Part of the **Forge Suite** for Blender 5.0+: **MeshForge** → [RetopoForge](https://github.com/tuandat1601/RetopoForge) → [TexForge](https://github.com/tuandat1601/TexForge) → [AnimForge](https://github.com/tuandat1601/AnimForge).*
@@ -71,13 +71,15 @@ MeshForge/
 ├── addon/                        # Standalone Blender 5.0+ Extension
 │   ├── blender_manifest.toml     # Extension manifest
 │   ├── ui_panel.py               # N-Panel UI & Build/Preview Operators
-│   ├── mesh_adapter.py           # [Adapter] Modular Props Mesh Builder
-│   ├── character_adapter.py      # [Adapter] Continuous Character & Rigify Fitting
-│   ├── sculpt_adapter.py         # [Adapter] Organic Sculpt Base Builder
-│   ├── preview_adapter.py        # [Adapter] 4-View Preview & mesh_report.json
+│   ├── mesh_adapter.py           # [Adapter] Modular Props Mesh Builder & Auto-UV
+│   ├── character_adapter.py      # [Adapter] Continuous 100%-Quad Character Builder
+│   ├── rigify_adapter.py         # [Adapter] Rigify Metarig Fitting & Auto Weights
+│   ├── sculpt_adapter.py         # [Adapter] Organic Sculpt Base Builder (Male & Female)
+│   ├── preview_adapter.py        # [Adapter] 4-View Ortho/Iso Preview & mesh_report.json
 │   └── core/                     # [Pure Python — Zero bpy]
 │       ├── ir.py / dsl.py        # Modular Props IR & Blueprint DSL
 │       └── character_ir.py / character_dsl.py # Character Skeleton & Loop DSL
+├── tests/                        # Pure-Python unit tests & Blender 5.x headless tests
 ├── workspace/
 │   ├── models/                   # Example prop & character Python blueprints
 │   ├── references/               # Orthographic reference sheets
@@ -99,8 +101,8 @@ MeshForge/
 ## Roadmap
 
 - [x] **v0.1** — Zero-`bpy` Core, Modular Props DSL (`box`, `cylinder`, `cone`, `taper`, `bevel`, `mirror`, `anchors`), 4-view Preview & `mesh_report.json`.
-- [x] **v0.2** — Continuous Character Engine (Skeleton-guided Box Extrude) & Rigify Metarig fitting bridge.
-- [ ] **v0.3** — Stylized Material Palette presets & clean Auto-UV integration with **TexForge**.
+- [x] **v0.2** — Continuous 100%-Quad Character Engine, Stage-2 Male/Female Sculpting, Rigify Metarig Fitting Bridge, Smart Auto-UV, and automated test suite.
+- [ ] **v0.3** — Stylized Material Palette presets, Clothing/Hair modules, & direct **TexForge** export.
 
 ---
 

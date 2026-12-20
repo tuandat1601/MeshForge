@@ -4,7 +4,7 @@ import importlib
 
 if "ui_panel" in locals():
     from .core import character_dsl, character_ir, dsl, ir
-    from . import character_adapter, mesh_adapter, preview_adapter, sculpt_adapter, ui_panel
+    from . import character_adapter, mesh_adapter, preview_adapter, rigify_adapter, sculpt_adapter, ui_panel
 
     importlib.reload(ir)
     importlib.reload(dsl)
@@ -13,6 +13,7 @@ if "ui_panel" in locals():
     importlib.reload(sculpt_adapter)
     importlib.reload(character_adapter)
     importlib.reload(mesh_adapter)
+    importlib.reload(rigify_adapter)
     importlib.reload(preview_adapter)
     importlib.reload(ui_panel)
 else:

@@ -58,10 +58,10 @@ def apply_sculpt_refinement(
     context,
     obj: bpy.types.Object,
     spec: CharacterSpec,
-) -> Tuple[int, int, int, int]:
+) -> Tuple[int, int, int, int, int, float]:
     """Subdivide and sculpt anatomical details directly on top of the base mesh object.
 
-    Returns updated (verts_count, faces_count, quads_count, tris_count).
+    Returns updated (verts_count, faces_count, quads_count, tris_count, non_manifold, shift_z).
     """
     levels = max(0, min(int(spec.subdiv_levels), 3))
     if levels > 0:
@@ -86,12 +86,15 @@ def apply_sculpt_refinement(
             bpy.data.meshes.remove(old_mesh)
 
     if not spec.sculpt_anatomy or spec.anatomy_strength <= 0.0:
-        mesh = obj.data
-        verts = len(mesh.vertices)
-        faces = len(mesh.polygons)
-        quads = sum(1 for p in mesh.polygons if len(p.vertices) == 4)
-        tris = sum(max(len(p.vertices) - 2, 1) for p in mesh.polygons)
-        return verts, faces, quads, tris
+        bm_chk = bmesh.new()
+        bm_chk.from_mesh(obj.data)
+        verts = len(bm_chk.verts)
+        faces = len(bm_chk.faces)
+        quads = sum(1 for f in bm_chk.faces if len(f.verts) == 4)
+        tris = sum(max(len(f.verts) - 2, 1) for f in bm_chk.faces)
+        non_manifold = sum(1 for e in bm_chk.edges if not e.is_manifold)
+        bm_chk.free()
+        return verts, faces, quads, tris, non_manifold, 0.0
 
     # --- Procedural Anatomical Sculpting Pass on subdivided mesh ---
     bm = bmesh.new()
@@ -111,6 +114,10 @@ def apply_sculpt_refinement(
     z_chest = j.get("chest", (0.0, 0.0, 0.74 * H))[2] / H
     z_neck = j.get("neck", (0.0, 0.0, 0.838 * H))[2] / H
     z_head_c = j.get("head", (0.0, 0.0, 0.925 * H))[2] / H
+    z_head_top = j.get("head_top", (0.0, 0.0, H))[2] / H
+    head_span = max(z_head_top - z_neck, 0.12)
+    head_scale = head_span / 0.162  # Normalized against 1.80m adult male head span (1 - 0.838)
+    muscle_s = 1.0 if is_male else 0.45
     z_knee = j.get("knee.L", (0.10, 0.0, 0.285 * H))[2] / H
     sh_pt = Vector(j.get("shoulder.L", (0.23, 0.0, 0.79 * H)))
     el_pt = Vector(j.get("elbow.L", (0.34, 0.01, 0.65 * H)))
@@ -200,6 +207,26 @@ def apply_sculpt_refinement(
                 # Subtle anatomical pubic/pelvic mound
                 pelvic_front = _gauss2(xn, 0.024, zn - (z_pelvis - 0.022), 0.024)
                 d.y -= 0.0065 * S * st * pelvic_front * front_mask
+            else:
+                # Soft feminine bust fullness + gentle under-bust crease + smooth hourglass tummy
+                bust_z = z_chest - 0.004
+                bust_lobe = _gauss2(xn - 0.044, 0.028, zn - bust_z, 0.026)
+                cleavage = _gauss2(xn, 0.011, zn - bust_z, 0.026)
+                under_bust = _gauss2(xn - 0.044, 0.032, zn - (bust_z - 0.028), 0.0075)
+                d.y -= 0.0145 * S * st * bust_lobe * front_mask
+                d.z -= 0.0025 * S * st * bust_lobe * front_mask
+                d.y += 0.0060 * S * st * cleavage * front_mask
+                d.y += 0.0055 * S * st * under_bust * front_mask
+
+                # Soft linea alba & navel (no blocky 6-pack)
+                soft_linea = _gauss2(xn, 0.008, zn - (z_waist + 0.002), 0.055)
+                navel = _gauss2(xn, 0.0065, zn - (z_waist - 0.020), 0.0065)
+                d.y += 0.0022 * S * st * soft_linea * front_mask
+                d.y += 0.0055 * S * st * navel * front_mask
+
+                # Gentle feminine lower tummy curve
+                tummy = _gauss2(xn, 0.030, zn - (z_waist - 0.038), 0.026)
+                d.y -= 0.0035 * S * st * tummy * front_mask
 
         # =====================================================================
         # 2. TORSO BACK: Spine Furrow, Trapezius, Scapulae, Lats, Sculpted Glutes
@@ -246,20 +273,20 @@ def apply_sculpt_refinement(
             # Deltoid cap around shoulder joint
             d_sh = (p_arm - sh_pt).length / H
             delt = _gauss(d_sh, 0.042)
-            d += n * (0.0095 * S * st * delt)
+            d += n * (0.0095 * S * st * muscle_s * delt)
 
             # Bicep & Tricep along upper arm (midpoint between shoulder & elbow)
             ua_mid = sh_pt.lerp(el_pt, 0.50)
             d_ua = (p_arm - ua_mid).length / H
             bicep = _gauss(d_ua, 0.045) * front_mask
             tricep = _gauss(d_ua, 0.048) * back_mask
-            d += n * (0.0070 * S * st * bicep + 0.0065 * S * st * tricep)
+            d += n * ((0.0070 * bicep + 0.0065 * tricep) * S * st * muscle_s)
 
             # Upper forearm brachioradialis fullness (just below elbow)
             fa_upper = el_pt.lerp(wr_pt, 0.30)
             d_fa = (p_arm - fa_upper).length / H
             forearm = _gauss(d_fa, 0.038)
-            d += n * (0.0055 * S * st * forearm)
+            d += n * (0.0055 * S * st * muscle_s * forearm)
 
         # =====================================================================
         # 4. LEGS: Quads, Patella (Kneecap), Shin Ridge, Calves (Gastrocnemius)
@@ -269,12 +296,12 @@ def apply_sculpt_refinement(
             # Quadriceps (front-outer thigh sweep + teardrop vastus medialis above knee)
             quad = _gauss2(leg_dx - 0.008, 0.030, zn - 0.375, 0.055) * front_mask
             teardrop = _gauss2(leg_dx + 0.014, 0.016, zn - (z_knee + 0.034), 0.022) * front_mask
-            d.y -= (0.0100 * quad + 0.0055 * teardrop) * S * st
-            d.x += sx * 0.0050 * S * st * quad
+            d.y -= (0.0100 * quad + 0.0055 * teardrop) * S * st * muscle_s
+            d.x += sx * 0.0050 * S * st * muscle_s * quad
 
             # Patella (kneecap) + subtle hollows beside knee
             patella = _gauss2(leg_dx, 0.013, zn - z_knee, 0.015) * front_mask
-            d.y -= 0.0065 * S * st * patella
+            d.y -= 0.0065 * S * st * (0.75 if not is_male else 1.0) * patella
 
             # Back of knee (popliteal fossa hollow)
             knee_back = _gauss2(leg_dx, 0.018, zn - z_knee, 0.018) * back_mask
@@ -283,8 +310,8 @@ def apply_sculpt_refinement(
             # Gastrocnemius (double-headed calf muscle on back of lower leg)
             calf_out = _gauss2(leg_dx - 0.012, 0.016, zn - 0.195, 0.038) * back_mask
             calf_in = _gauss2(leg_dx + 0.010, 0.015, zn - 0.188, 0.034) * back_mask
-            d.y += (0.0105 * calf_out + 0.0095 * calf_in) * S * st
-            d.x += sx * (0.0045 * calf_out - 0.0035 * calf_in) * S * st
+            d.y += (0.0105 * calf_out + 0.0095 * calf_in) * S * st * (0.65 if not is_male else 1.0)
+            d.x += sx * (0.0045 * calf_out - 0.0035 * calf_in) * S * st * muscle_s
 
             # Achilles tendon pinch above heel
             achilles_side = _gauss2(abs(leg_dx) - 0.014, 0.009, zn - 0.075, 0.028) * back_mask
@@ -293,51 +320,56 @@ def apply_sculpt_refinement(
         # =====================================================================
         # 5. HEAD & FACE: Brow Ridge, Eye Sockets, Nose, Cheeks, Lips, Jaw, Ears
         # =====================================================================
-        if zn > z_neck + 0.022:
-            # Local head-relative coordinates
-            hz = zn - z_head_c  # 0 at mid-face (~nose/cheekbone), +0.075 top, -0.055 chin
+        if zn > z_neck + 0.022 * head_scale:
+            # Head-span normalized coordinates so facial features adapt to any head ratio (4.5-head to 7.6-head)
+            hz = (zn - z_head_c) / head_scale
+            hxn = xn / head_scale
+            hyn = yn / head_scale
+            f_str = S * st * head_scale
 
             if front_mask > 0.05:
-                # Brow ridge (supraorbital ridge)
-                brow = _gauss2(xn - 0.015, 0.018, hz - 0.022, 0.0065)
-                d.y -= 0.0055 * S * st * brow * front_mask
+                # Brow ridge (softer on female)
+                brow = _gauss2(hxn - 0.015, 0.018, hz - 0.022, 0.0065)
+                d.y -= (0.0055 if is_male else 0.0028) * f_str * brow * front_mask
 
                 # Recessed eye sockets (orbits)
-                eye_sock = _gauss2(xn - 0.017, 0.011, hz - 0.011, 0.0085)
-                d.y += 0.0085 * S * st * eye_sock * front_mask
+                eye_sock = _gauss2(hxn - 0.017, 0.011, hz - 0.011, 0.0085)
+                d.y += 0.0085 * f_str * eye_sock * front_mask
 
                 # Nose bridge + prominent nose tip
-                nose_bridge = _gauss2(xn, 0.0065, hz - 0.004, 0.013)
-                nose_tip = _gauss2(xn, 0.0075, hz + 0.007, 0.0065)
-                nose_wings = _gauss2(xn - 0.0075, 0.005, hz + 0.008, 0.0045)
-                d.y -= (0.0090 * nose_bridge + 0.0120 * nose_tip + 0.0040 * nose_wings) * S * st * front_mask
-                d.z -= 0.0020 * S * st * nose_tip * front_mask
+                nose_bridge = _gauss2(hxn, 0.0065, hz - 0.004, 0.013)
+                nose_tip = _gauss2(hxn, 0.0075, hz + 0.007, 0.0065)
+                nose_wings = _gauss2(hxn - 0.0075, 0.005, hz + 0.008, 0.0045)
+                nose_s = 1.0 if is_male else 0.78
+                d.y -= (0.0090 * nose_bridge + 0.0120 * nose_tip + 0.0040 * nose_wings) * f_str * nose_s * front_mask
+                d.z -= 0.0020 * f_str * nose_s * nose_tip * front_mask
 
                 # Cheekbones (zygomatic arch)
-                cheek = _gauss2(xn - 0.028, 0.014, hz + 0.002, 0.011)
-                d.y -= 0.0045 * S * st * cheek * front_mask
-                d.x += sx * 0.0035 * S * st * cheek
+                cheek = _gauss2(hxn - 0.028, 0.014, hz + 0.002, 0.011)
+                d.y -= 0.0045 * f_str * cheek * front_mask
+                d.x += sx * 0.0035 * f_str * cheek
 
                 # Upper & lower lips + mouth parting crease
-                lip_upper = _gauss2(xn, 0.014, hz + 0.022, 0.0040)
-                lip_crease = _gauss2(xn, 0.015, hz + 0.0265, 0.0025)
-                lip_lower = _gauss2(xn, 0.012, hz + 0.031, 0.0042)
-                d.y -= (0.0050 * lip_upper + 0.0045 * lip_lower) * S * st * front_mask
-                d.y += 0.0045 * S * st * lip_crease * front_mask
+                lip_upper = _gauss2(hxn, 0.014, hz + 0.022, 0.0040)
+                lip_crease = _gauss2(hxn, 0.015, hz + 0.0265, 0.0025)
+                lip_lower = _gauss2(hxn, 0.012, hz + 0.031, 0.0042)
+                d.y -= (0.0050 * lip_upper + 0.0045 * lip_lower) * f_str * front_mask
+                d.y += 0.0045 * f_str * lip_crease * front_mask
 
-                # Strong masculine chin & jawline
-                chin = _gauss2(xn, 0.014, hz + 0.045, 0.010)
-                d.y -= 0.0065 * S * st * chin * front_mask
-                jaw = _gauss2(xn - 0.032, 0.012, hz + 0.028, 0.014)
-                d.x += sx * 0.0045 * S * st * jaw
+                # Chin & jawline (strong masculine vs delicate feminine)
+                chin = _gauss2(hxn, 0.014, hz + 0.045, 0.010)
+                d.y -= (0.0065 if is_male else 0.0032) * f_str * chin * front_mask
+                if is_male:
+                    jaw = _gauss2(hxn - 0.032, 0.012, hz + 0.028, 0.014)
+                    d.x += sx * 0.0045 * f_str * jaw
 
             # Stylized Ears on left & right sides of head
             if side_mask > 0.15 and abs(hz) < 0.032:
-                ear_y = yn - 0.004
+                ear_y = hyn - 0.004
                 ear = _gauss2(ear_y, 0.012, hz - 0.002, 0.017)
                 ear_bowl = _gauss2(ear_y + 0.003, 0.006, hz - 0.002, 0.009)
-                d.x += sx * (0.0185 * ear - 0.0055 * ear_bowl) * S * st * side_mask
-                d.y += 0.0045 * S * st * ear * side_mask
+                d.x += sx * (0.0185 * ear - 0.0055 * ear_bowl) * f_str * side_mask
+                d.y += 0.0045 * f_str * ear * side_mask
 
         disps[idx] = d
 
@@ -357,9 +389,11 @@ def apply_sculpt_refinement(
 
     # Re-ground lowest vertex cleanly to Z = 0.0
     min_z = min(v.co.z for v in bm.verts)
+    shift_z = 0.0
     if abs(min_z) > 1e-5:
+        shift_z = -min_z
         for v in bm.verts:
-            v.co.z -= min_z
+            v.co.z += shift_z
 
     bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
     for f in bm.faces:
@@ -369,9 +403,10 @@ def apply_sculpt_refinement(
     faces_count = len(bm.faces)
     quads_count = sum(1 for f in bm.faces if len(f.verts) == 4)
     tris_count = sum(max(len(f.verts) - 2, 1) for f in bm.faces)
+    non_manifold = sum(1 for e in bm.edges if not e.is_manifold)
 
     bm.to_mesh(obj.data)
     obj.data.update()
     bm.free()
 
-    return verts_count, faces_count, quads_count, tris_count
+    return verts_count, faces_count, quads_count, tris_count, non_manifold, shift_z

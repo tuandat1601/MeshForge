@@ -93,3 +93,34 @@ Tài liệu ghi chép toàn bộ **kinh nghiệm thực chiến, kiến thức h
 - **Cách khắc phục dứt điểm**:
   - Đồng bộ 1-1 `_LEG_ANGLES = [-135°, -90°, -45°, 0°, +45°, +90°, +135°, 180°]` trong `character_adapter.py` (và cập nhật lại index vòng bàn chân tương ứng với `s_i = 1` là mũi chân Front, `s_i = 5` là gót chân Back).
   - Kết quả: mọi cạnh dọc từ thân chảy thẳng xuống đùi không xoắn 1 độ nào, các quad ở vùng háng và mông phẳng tuyệt đối dưới Shade Flat, khe mông và nếp háng sắc nét chuẩn giải phẫu low-poly.
+
+---
+
+### 9. Các lỗi & bẫy Blender 5.1 đã phát hiện và xử lý triệt để (v0.2.0 Audit & Test Suite)
+
+1. **`hasattr(bpy.ops.object, "...")` LUÔN trả về `True` trong Blender**:
+   - **Bẫy**: `bpy.ops.object` là dynamic proxy (`BPyOpsSubMod`) nên `hasattr(bpy.ops.object, "armature_basic_human_metarig_add")` luôn là `True` kể cả khi chưa bật Rigify, khiến code bỏ qua bước `addon_enable(module="rigify")`.
+   - **Cách tránh**: Luôn kiểm tra `"rigify" in context.preferences.addons` trước khi gọi operator, và gọi `bpy.ops.object.armature_basic_human_metarig_add()` **không truyền `location=`** (Blender 5.1 không nhận tham số `location` trên operator này).
+2. **`ReferenceError: StructRNA of type Object has been removed` sau `bpy.ops.object.join()`**:
+   - **Bẫy**: Khi join nhiều mesh trong `finalize_model_to_scene(join=True)`, các mesh phụ bị xóa khỏi `bpy.data.objects`. Nếu sau đó duyệt lại list `objs` ban đầu để tìm `EMPTY` xóa đi sẽ crash `ReferenceError`.
+   - **Cách tránh**: Tách sẵn `empty_objs = [o for o in objs if o.type == "EMPTY"]` **trước** khi gọi `join()`, luôn ép về `OBJECT` mode trước mọi operator cấp object, và lưu `mw = obj.matrix_world.copy()` trước khi `obj.parent = None` để không mất transform.
+3. **Cạnh dây nội bộ (1 non-manifold edge) trong `lathe` khi 2 điểm liên tiếp có `r = 0`**:
+   - **Bẫy**: Nếu profile `lathe` kết thúc bằng 2 điểm trục liên tiếp `(0.0, 0.03)` → `(0.0, 0.00)` (như đáy phễu `brass_funnel`), vòng nối quad + `remove_doubles` sẽ tạo ra 1 cạnh dây (wire edge) nối 2 cực bên trong khối đặc.
+   - **Cách tránh**: Trong `_build_lathe_bmesh()`, tạo đúng 1 đỉnh cực cho điểm có `|r| <= 1e-6`, nối tam giác vào cực, và **bỏ qua** cặp 2 điểm cực liên tiếp.
+4. **Cực 12 tam giác (12-pole triangle fan) ở đỉnh đầu nhân vật**:
+   - **Bẫy**: Đóng chóp đầu 12 đỉnh bằng 1 điểm `crown_v` sinh ra 12 tam giác chụm cực → khi chạy Catmull-Clark Subdivision (`sculpt_adapter.py`) tạo nếp nhăn/pinch trên đỉnh đầu.
+   - **Cách tránh**: Đóng nắp vòng 12 đỉnh bằng **lưới `2×4` toàn Quad** (3 đỉnh nội tâm `i_f`, `i_m`, `i_b` trên trục đối xứng `X = 0` → 8 mặt quad, 0 tam giác, 100% quad base mesh).
+5. **Tâm cục bộ của `tube` lệch khỏi `(0, 0, 0)`**:
+   - **Bẫy**: `tube()` nhận danh sách điểm 3D trực tiếp (có thể không đối xứng quanh gốc như ống `money_cannon.py`), nên tính AABB giả định tâm `(0, 0, 0)` sẽ làm lệch anchor `on_top_of` / `bounds`.
+   - **Cách tránh**: Tính `_part_local_center_offset()` riêng cho `tube` trong `dsl.py` khi resolve anchor & bounding box mà không làm thay đổi tọa độ điểm gốc của blueprint.
+6. **Reset `Emission Strength` về `0.0` khi tái sử dụng Material**:
+   - **Bẫy**: Chỉ set `Emission Strength` bên trong `if mat_spec.emission > 0.0:` khiến material cũ vẫn phát sáng mãi sau khi chỉnh về `0.0`.
+   - **Cách tránh**: Luôn gán `bsdf.inputs["Emission Strength"].default_value = max(0.0, float(mat_spec.emission))` ở mọi lần build.
+7. **Đồng bộ `joints` & `non_manifold` sau `sculpt_adapter.py` + chuẩn hóa mặt theo `head_span`**:
+   - **Bẫy**: Sculpt re-ground `v.co.z -= min_z` làm lệch tọa độ `joints` so với lưới; công thức mặt chia theo chiều cao toàn thân `H` làm lệch mắt/mũi/miệng trên archetype đầu to (`child`, `teen_female`); thiếu nhánh `gender="female"`.
+   - **Cách tránh**: Trả về `(verts, faces, quads, tris, non_manifold, shift_z)` từ `sculpt_adapter`, dịch `joints` theo `shift_z`, lưu `obj["meshforge_joints"]` trực tiếp lên object để `Fit Rigify` hoạt động mọi lúc, và chuẩn hóa tọa độ mặt theo `head_span = z_head_top - z_neck`.
+8. **Auto-Reload timer mất sau khi mở lại file `.blend` & Preview bị lẫn object ngoài**:
+   - **Cách tránh**: Đăng ký `@persistent` `load_post` handler để tự bật lại watcher; trong `preview_adapter.py`, tạm ẩn (`hide_render = True`) mọi object ngoài `MeshForge_Build` (khôi phục trong `finally:`), dùng camera `ORTHO` thật cho 3 góc Front/Side/Back và ghép ảnh bằng `numpy`.
+9. **Kiểm thử tự động chống hồi quy (Regression Testing)**:
+   - Pure-Python Core test: `python3 -m unittest discover -s tests -p "test_*.py" -v`
+   - Blender 5.1 Headless Integration test: `/Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --python-exit-code 1 --python tests/blender_integration_test.py` (luôn dùng `--factory-startup` để tránh xung đột đăng ký với symlink extension đang bật sẵn).

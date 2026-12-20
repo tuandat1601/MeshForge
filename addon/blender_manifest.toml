@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "meshforge"
-version = "0.1.5"
+version = "0.2.0"
 name = "MeshForge"
 tagline = "Code-driven Low-Poly 3D Modeling DSL for Blender 5.0+"
 maintainer = "MeshForge"

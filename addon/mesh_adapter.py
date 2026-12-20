@@ -128,38 +128,131 @@ def _get_or_create_material(mat_spec: MaterialSpec) -> bpy.types.Material:
             bsdf.inputs["Transmission"].default_value = mat_spec.transmission
         if "Alpha" in bsdf.inputs:
             bsdf.inputs["Alpha"].default_value = mat_spec.alpha
-        if mat_spec.emission > 0.0:
-            if "Emission Color" in bsdf.inputs:
-                bsdf.inputs["Emission Color"].default_value = (r, g, b, 1.0)
-            if "Emission Strength" in bsdf.inputs:
-                bsdf.inputs["Emission Strength"].default_value = mat_spec.emission
+        if "Emission Color" in bsdf.inputs:
+            bsdf.inputs["Emission Color"].default_value = (r, g, b, 1.0)
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = max(0.0, float(mat_spec.emission))
 
     return mat
 
 
+def _ensure_object_mode(context) -> None:
+    """Safely switch to OBJECT mode before running object-level operators."""
+    active = getattr(context, "active_object", None)
+    if active is not None and active.mode != "OBJECT":
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            pass
+
+
+def apply_auto_uv(context, obj: bpy.types.Object, angle_limit_deg: float = 66.0, island_margin: float = 0.02) -> bool:
+    """Generate clean non-overlapping UVs via Smart UV Project (with pure-bmesh box fallback)."""
+    if obj.type != "MESH" or obj.data is None or len(obj.data.polygons) == 0:
+        return False
+
+    _ensure_object_mode(context)
+    mesh = obj.data
+    if not mesh.uv_layers:
+        mesh.uv_layers.new(name="UVMap")
+
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(
+            angle_limit=math.radians(angle_limit_deg),
+            island_margin=island_margin,
+            correct_aspect=True,
+            scale_to_bounds=True,
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+        return True
+    except Exception:
+        _ensure_object_mode(context)
+        # Pure bmesh triplanar/box fallback so Auto-UV never fails in restricted contexts
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        uv_layer = bm.loops.layers.uv.verify()
+        for f in bm.faces:
+            n = f.normal
+            ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+            for loop in f.loops:
+                co = loop.vert.co
+                if az >= ax and az >= ay:
+                    u, v = co.x, co.y
+                elif ax >= ay:
+                    u, v = co.y, co.z
+                else:
+                    u, v = co.x, co.z
+                loop[uv_layer].uv = (u * 0.5 + 0.5, v * 0.5 + 0.5)
+        bm.to_mesh(mesh)
+        mesh.update()
+        bm.free()
+        return True
+
+
+def _join_mesh_objects(
+    context,
+    mesh_objs: List[bpy.types.Object],
+    target_name: str,
+) -> bpy.types.Object:
+    """Safely unparent (preserving world transforms) and join multiple mesh objects into one."""
+    _ensure_object_mode(context)
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in mesh_objs:
+        mw = obj.matrix_world.copy()
+        obj.parent = None
+        obj.matrix_world = mw
+        obj.select_set(True)
+    context.view_layer.objects.active = mesh_objs[0]
+    if len(mesh_objs) > 1:
+        bpy.ops.object.join()
+    joined = context.view_layer.objects.active
+    joined.name = target_name
+    return joined
+
+
 def _build_lathe_bmesh(bm: bmesh.types.BMesh, part: PartSpec) -> None:
-    """Revolve a 2D (radius, z) profile around the Z axis."""
+    """Revolve a 2D (radius, z) profile around the Z axis cleanly without axis wire edges."""
     if len(part.profile) < 2:
         raise ValueError(f"Lathe part '{part.name}' requires at least 2 profile points.")
 
     segs = max(3, part.segments)
     rings: List[List[bmesh.types.BMVert]] = []
+    is_pole: List[bool] = []
     for r, z in part.profile:
-        ring = []
-        for s in range(segs):
-            ang = (2.0 * math.pi * s) / segs
-            ring.append(bm.verts.new((r * math.cos(ang), r * math.sin(ang), z)))
-        rings.append(ring)
+        if abs(r) <= 1e-6:
+            rings.append([bm.verts.new((0.0, 0.0, z))])
+            is_pole.append(True)
+        else:
+            ring = []
+            for s in range(segs):
+                ang = (2.0 * math.pi * s) / segs
+                ring.append(bm.verts.new((r * math.cos(ang), r * math.sin(ang), z)))
+            rings.append(ring)
+            is_pole.append(False)
 
     n_rings = len(rings)
     pair_count = n_rings if part.closed_profile else (n_rings - 1)
     for i in range(pair_count):
+        j = (i + 1) % n_rings
+        # Skip consecutive pole points on the rotation axis (they would create an internal wire edge)
+        if is_pole[i] and is_pole[j]:
+            continue
         r0 = rings[i]
-        r1 = rings[(i + 1) % n_rings]
+        r1 = rings[j]
         for s in range(segs):
             sn = (s + 1) % segs
             try:
-                bm.faces.new((r0[s], r0[sn], r1[sn], r1[s]))
+                if is_pole[i]:
+                    bm.faces.new((r0[0], r1[sn], r1[s]))
+                elif is_pole[j]:
+                    bm.faces.new((r0[s], r0[sn], r1[0]))
+                else:
+                    bm.faces.new((r0[s], r0[sn], r1[sn], r1[s]))
             except ValueError:
                 pass
 
@@ -575,6 +668,21 @@ def build_model_in_scene(
         context.view_layer.update()
         bmin, bmax = _compute_world_bounds(created_meshes)
 
+    # Optional join_mesh directly on build (honoring Model.config(join_mesh=True))
+    if spec.join_mesh and len(created_meshes) > 1:
+        joined = _join_mesh_objects(context, created_meshes, spec.name)
+        joined.parent = root_empty
+        created_meshes = [joined]
+        context.view_layer.update()
+        bmin, bmax = _compute_world_bounds(created_meshes)
+
+    # Optional Auto-UV pass (Smart UV Project for TexForge / game engines)
+    uv_generated = False
+    if spec.auto_uv and created_meshes:
+        for obj in created_meshes:
+            if apply_auto_uv(context, obj):
+                uv_generated = True
+
     dimensions = [
         round(bmax[0] - bmin[0], 4),
         round(bmax[1] - bmin[1], 4),
@@ -588,6 +696,7 @@ def build_model_in_scene(
         "total_faces": total_faces,
         "total_tris": total_tris,
         "non_manifold_edges": total_non_manifold,
+        "auto_uv": uv_generated,
         "bounds_min": bmin,
         "bounds_max": bmax,
         "dimensions_m": {"width_x": dimensions[0], "depth_y": dimensions[1], "height_z": dimensions[2]},
@@ -611,9 +720,12 @@ def finalize_model_to_scene(context, join: bool = False) -> str:
     objs = list(col.objects)
     root_name = "MeshForge_Asset"
     mesh_objs = []
+    empty_objs = []
     for obj in objs:
-        if obj.type == "EMPTY" and obj.name.startswith("MF_Root_"):
-            root_name = obj.name.replace("MF_Root_", "")
+        if obj.type == "EMPTY":
+            empty_objs.append(obj)
+            if obj.name.startswith("MF_Root_"):
+                root_name = obj.name.replace("MF_Root_", "")
         elif obj.type == "MESH":
             mesh_objs.append(obj)
 
@@ -625,18 +737,10 @@ def finalize_model_to_scene(context, join: bool = False) -> str:
             col.objects.unlink(obj)
 
     if join and mesh_objs:
-        bpy.ops.object.select_all(action="DESELECT")
-        for obj in mesh_objs:
-            obj.parent = None
-            obj.select_set(True)
-        context.view_layer.objects.active = mesh_objs[0]
-        bpy.ops.object.join()
-        joined = context.view_layer.objects.active
-        joined.name = root_name
-        # Remove now-unused root empty
-        for obj in objs:
-            if obj.type == "EMPTY":
-                bpy.data.objects.remove(obj, do_unlink=True)
+        joined = _join_mesh_objects(context, mesh_objs, root_name)
+        # Remove now-unused root empties (collected before join so no stale StructRNA refs!)
+        for emp in empty_objs:
+            bpy.data.objects.remove(emp, do_unlink=True)
         return f"Finalized & joined into '{joined.name}'"
 
     return f"Finalized '{root_name}' ({len(mesh_objs)} parts) to Scene Collection"
